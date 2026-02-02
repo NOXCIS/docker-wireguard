@@ -1,0 +1,156 @@
+# Build and Push Distroless WireGuard Base Image (Daily)
+
+stages:
+  - build
+
+variables:
+  DOCKER_IMAGE: noxcis/distroless-wireguard
+  # GitHub Container Registry
+  GHCR_IMAGE: ghcr.io/noxcis/distroless-wireguard
+  # GitLab Container Registry (uses CI variables)
+  GITLAB_REGISTRY_IMAGE: $CI_REGISTRY_IMAGE
+  # Platforms for multi-arch build
+  PLATFORMS: "linux/amd64,linux/arm64,linux/arm/v6,linux/arm/v7"
+
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"  # Manual trigger from GitLab UI
+    - if: $CI_PIPELINE_SOURCE == "api"  # API trigger
+    - if: $CI_PIPELINE_SOURCE == "trigger"
+
+build_and_push_multiarch:
+  stage: build
+  tags:
+    - docker
+  # Using instance executor - Docker runs directly on the host
+  # Ensure the instance runner host has: Docker, buildx, and sufficient resources (8GB+ RAM, 4+ CPUs)
+  timeout: 60 minutes
+  variables:
+    DOCKER_BUILDKIT: 1
+    BUILDKIT_STEP_LOG_MAX_SIZE: 50000000
+    BUILDKIT_STEP_LOG_MAX_SPEED: 100000000
+    BUILDKIT_CACHE_MOUNT_NS: "buildkit"
+  before_script:
+    - docker --version
+    - docker buildx version || echo "Buildx not found, will be set up"
+    - git --version || { echo "Git not found" && exit 1; }
+
+    - |
+      if [ "$CI_PIPELINE_SOURCE" == "schedule" ] || \
+         [ "$CI_PIPELINE_SOURCE" == "web" ] || \
+         [ "$CI_PIPELINE_SOURCE" == "api" ] || \
+         [ "$CI_PIPELINE_SOURCE" == "trigger" ] || \
+         [ "$FORCE_BUILD" == "true" ]; then
+        echo "SHOULD_BUILD=true" >> build.env
+      else
+        LAST_COMMIT_TIME=$(git log -1 --format=%ct)
+        CURRENT_TIME=$(date +%s)
+        TIME_DIFF=$((CURRENT_TIME - LAST_COMMIT_TIME))
+        HOURS_SINCE_COMMIT=$((TIME_DIFF / 3600))
+        if [ $HOURS_SINCE_COMMIT -lt 24 ]; then
+          echo "SHOULD_BUILD=true" >> build.env
+        else
+          echo "SHOULD_BUILD=false" >> build.env
+        fi
+      fi
+
+    - |
+      source build.env
+      if [ "$SHOULD_BUILD" == "true" ]; then
+        docker run --rm --privileged tonistiigi/binfmt --install all >/dev/null 2>&1
+        docker run --rm --platform linux/arm64 alpine:latest echo "test" >/dev/null 2>&1
+      fi
+
+    - |
+      source build.env
+      if [ "$SHOULD_BUILD" == "true" ]; then
+        if ! docker buildx version >/dev/null 2>&1; then
+          echo "Buildx not found, installing..."
+          mkdir -p ~/.docker/cli-plugins
+          curl -L https://github.com/docker/buildx/releases/latest/download/buildx-v$(curl -s https://api.github.com/repos/docker/buildx/releases/latest | grep tag_name | cut -d'"' -f4 | sed 's/v//').linux-amd64 -o ~/.docker/cli-plugins/docker-buildx
+          chmod +x ~/.docker/cli-plugins/docker-buildx
+        fi
+        docker buildx rm multiarch-builder 2>/dev/null || true
+        docker buildx create \
+          --name multiarch-builder \
+          --driver docker-container \
+          --driver-opt network=host \
+          --driver-opt image=moby/buildkit:latest \
+          --use
+        docker buildx inspect --bootstrap >/dev/null 2>&1
+        docker buildx ls >/dev/null 2>&1 || true
+      fi
+
+    - |
+      source build.env
+      if [ "$SHOULD_BUILD" == "true" ]; then
+        echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin >/dev/null 2>&1 || { echo "❌ Docker Hub login failed"; exit 1; }
+        if [ -z "$GHCR_TOKEN" ] || [ -z "$GHCR_USERNAME" ]; then
+          echo "⚠️  Skipping GitHub Container Registry"
+        else
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin >/dev/null 2>&1 || { echo "❌ GitHub Container Registry login failed"; exit 1; }
+        fi
+        docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY" >/dev/null 2>&1 || { echo "❌ GitLab Container Registry login failed"; exit 1; }
+      fi
+
+  script:
+    - source build.env
+    - |
+      if [ "$SHOULD_BUILD" == "true" ]; then
+        build_with_retry() {
+          local max_attempts=3
+          local attempt=1
+          local delay=5
+          while [ $attempt -le $max_attempts ]; do
+            if [ $attempt -gt 1 ]; then
+              echo "Retry attempt $attempt/$max_attempts"
+            fi
+            if docker buildx build \
+              --platform "$PLATFORMS" \
+              --push \
+              --file Dockerfile.wireguard \
+              --tag "$DOCKER_IMAGE:latest" \
+              --tag "$DOCKER_IMAGE:$CI_COMMIT_SHA" \
+              --tag "$GHCR_IMAGE:latest" \
+              --tag "$GHCR_IMAGE:$CI_COMMIT_SHA" \
+              --tag "$GITLAB_REGISTRY_IMAGE:latest" \
+              --tag "$GITLAB_REGISTRY_IMAGE:$CI_COMMIT_SHA" \
+              --progress=auto \
+              .; then
+              return 0
+            fi
+            if [ $attempt -lt $max_attempts ]; then
+              sleep $delay
+              delay=$((delay * 2))
+              attempt=$((attempt + 1))
+              docker buildx stop multiarch-builder >/dev/null 2>&1 || true
+              docker buildx inspect --bootstrap multiarch-builder >/dev/null 2>&1
+            else
+              return 1
+            fi
+          done
+        }
+        if build_with_retry; then
+          echo "✅ Build completed successfully"
+        else
+          echo "❌ Build failed after retries"
+          exit 1
+        fi
+      else
+        echo "Build skipped - no changes detected"
+      fi
+
+  after_script:
+    - |
+      docker buildx rm multiarch-builder >/dev/null 2>&1 || true
+      rm -f build.env
+      docker logout >/dev/null 2>&1 || true
+      docker logout ghcr.io >/dev/null 2>&1 || true
+      docker logout "$CI_REGISTRY" >/dev/null 2>&1 || true
+      docker system prune -f --volumes >/dev/null 2>&1 || true
+
+  rules:
+    - exists:
+        - Dockerfile.wireguard

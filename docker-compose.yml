@@ -1,0 +1,27 @@
+# Distroless WireGuard base image - internal service is sleep (keeps container up for continuations).
+# Override command in your compose or Dockerfile to run wg-quick, your script, etc.
+# Build: docker compose build
+
+services:
+  wireguard:
+    build:
+      context: .
+      dockerfile: Dockerfile.wireguard
+    image: distroless-wireguard:latest
+    container_name: wireguard
+    cap_add:
+      - NET_ADMIN
+    # Optional: load WireGuard kernel module if not built into host kernel
+    # cap_add:
+    #   - SYS_MODULE
+    # volumes:
+    #   - /lib/modules:/lib/modules:ro
+    environment:
+      - TZ=UTC
+    volumes:
+      - ./conf:/etc/wireguard
+    ports:
+      - "51820:51820/udp"
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    restart: unless-stopped
